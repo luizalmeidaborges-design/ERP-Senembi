@@ -125,6 +125,21 @@ def add_product_cost(quote, extra, profit):
     return result
 
 
+def ml_items(value):
+    """Anúncios do Mercado Livre vinculados ao produto: aceita MLB123, MLB-123, links e MLB123:456 (variação)."""
+    out = []
+    for part in re.split(r'[\s,;]+', str(value or '').upper()):
+        if not part:
+            continue
+        m = re.search(r'MLB-?(\d{6,})(?::(\d+))?', part)
+        if not m:
+            raise ValueError(f'Anúncio do Mercado Livre inválido: {part}. Use o código MLB do anúncio.')
+        code = f'MLB{m.group(1)}' + (f':{m.group(2)}' if m.group(2) else '')
+        if code not in out:
+            out.append(code)
+    return out
+
+
 def data_dir():
     path = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'share') / 'Senembi' / 'ERP'
     path.mkdir(parents=True, exist_ok=True)

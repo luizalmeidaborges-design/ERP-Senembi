@@ -1,8 +1,10 @@
 // ERP Senembi — Cloudflare Worker
 // 1) Pede usuário e senha (ERP_USUARIO / ERP_SENHA) para tudo: páginas e API.
 // 2) /api/*: cadastros, orçamentos, Kanban, parâmetros, importação e exportação no D1 (binding DB).
-// 3) O resto vem da pasta public/ (binding ASSETS).
+// 3) /ml/*: login do Mercado Livre e notificações de venda (ver src/mercadolivre.js).
+// 4) O resto vem da pasta public/ (binding ASSETS).
 import { DEFAULT_RATES, KINDS, Store, UserError } from './core.js';
+import * as ML from './mercadolivre.js';
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8' } });
@@ -92,7 +94,7 @@ async function corpo(request) {
 const SAVERS = { filaments: 'saveFilament', components: 'saveComponent', products: 'saveProduct',
   orders: 'saveOrder', projects: 'saveProject' };
 
-async function api(request, env, path) {
+async function api(request, env, path, ctx) {
   const store = new Store(env.DB);
   const m = request.method;
   let r;
@@ -139,7 +141,72 @@ async function api(request, env, path) {
     if (b.confirmar !== 'SUBSTITUIR') throw new UserError('Confirme a substituição dos dados.');
     return json(await store.importAll(b.dados));
   }
+  if (path.startsWith('/api/ml/')) return apiMercadoLivre(request, env, path, m);
   return json({ erro: 'Rota não encontrada.' }, 404);
+}
+
+async function apiMercadoLivre(request, env, path, m) {
+  const db = env.DB;
+  const origem = new URL(request.url).origin;
+  if (path === '/api/ml/estado' && m === 'GET') return json(await ML.estado(env, db, origem));
+  if (path === '/api/ml/buscar' && m === 'POST') return json(await ML.buscarVendasRecentes(env, db, 7));
+  if (path === '/api/ml/anuncios' && m === 'GET') return json(await ML.anuncios(env, db));
+  if (path === '/api/ml/vinculo' && m === 'PUT') {
+    const b = await corpo(request);
+    await ML.vincular(db, b.item_id, b.product_id == null || b.product_id === '' ? null : Number(b.product_id));
+    return json({ ok: true });
+  }
+  if (path === '/api/ml/telegram' && m === 'POST') return json(await ML.ligarTelegram(env, db));
+  if (path === '/api/ml/telegram/teste' && m === 'POST') {
+    if (!(await ML.avisar(env, db, '🔔 Teste do ERP Senembi: os avisos de venda chegam aqui.'))) throw new UserError('Telegram ainda não ligado.');
+    return json({ ok: true });
+  }
+  if (path === '/api/ml/desconectar' && m === 'POST') {
+    await ML.garantirTabelas(db);
+    await db.prepare("DELETE FROM integracoes WHERE key='ml_auth'").run();
+    return json({ ok: true });
+  }
+  return json({ erro: 'Rota não encontrada.' }, 404);
+}
+
+// Mercado Livre: /ml/notificacoes é pública (o ML chama sem login); o resto exige a sessão do ERP.
+// A notificação só traz o id da venda; os dados vêm sempre da API com o nosso token, então uma
+// notificação falsa no máximo faz o Worker consultar uma venda que não é da conta (e é ignorada).
+async function mercadoLivre(request, env, ctx, url) {
+  if (url.pathname === '/ml/notificacoes') {
+    if (request.method !== 'POST') return json({ ok: true });
+    const n = await request.json().catch(() => ({}));
+    const pedido = String(n.resource || '').match(/^\/orders\/(\d+)$/);
+    if (env.DB && ML.configurado(env) && n.topic === 'orders_v2' && String(n.application_id) === String(env.ML_APP_ID) && pedido) {
+      // O ML exige resposta em até 500 ms: processa depois de responder.
+      ctx.waitUntil(ML.processarVenda(env, env.DB, pedido[1]).catch((e) => console.error('ML notificação', e)));
+    }
+    return json({ ok: true });
+  }
+  if (!(await sessaoValida(request, env))) return new Response(null, { status: 303, headers: { Location: '/login' } });
+  if (!ML.configurado(env)) return new Response('Crie ML_APP_ID e ML_CLIENT_SECRET no Cloudflare antes de conectar.', { status: 503 });
+  if (url.pathname === '/ml/conectar') {
+    const exp = String(Date.now() + 15 * 60000);
+    const state = `${exp}.${await hmac(env, 'ml:' + exp)}`;
+    return new Response(null, { status: 303, headers: { Location: ML.urlAutorizacao(env, url.origin, state), 'Cache-Control': 'no-store' } });
+  }
+  if (url.pathname === '/ml/retorno') {
+    const [exp, sig] = String(url.searchParams.get('state') || '').split('.');
+    if (!exp || !sig || !(Number(exp) > Date.now()) || !(await iguais(sig, await hmac(env, 'ml:' + exp)))) {
+      return new Response('Pedido de conexão expirado ou inválido. Volte ao ERP e clique em Conectar de novo.', { status: 400 });
+    }
+    const code = url.searchParams.get('code');
+    if (!code) return new Response(`O Mercado Livre não autorizou: ${url.searchParams.get('error') || 'sem código'}`, { status: 400 });
+    try {
+      await ML.garantirTabelas(env.DB);
+      await ML.concluirLogin(env, env.DB, code, url.origin);
+    } catch (e) {
+      console.error(e);
+      return new Response(`Não foi possível conectar: ${e.message}`, { status: 502 });
+    }
+    return new Response(null, { status: 303, headers: { Location: '/#mercadolivre', 'Cache-Control': 'no-store' } });
+  }
+  return new Response('Não encontrado.', { status: 404 });
 }
 
 // Sincronização do app desktop: autenticada por token (ERP_SYNC_TOKEN), não pelo login do navegador.
@@ -164,7 +231,7 @@ async function sincronizar(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     // Sem usuário/senha configurados, nada é servido (falha fechada).
     if (!env.ERP_USUARIO || !env.ERP_SENHA) {
       return new Response('ERP bloqueado: configure ERP_USUARIO e ERP_SENHA no Cloudflare.', { status: 503 });
@@ -187,6 +254,7 @@ export default {
         : paginaLogin();
     }
     if (url.pathname === '/api/sync') return sincronizar(request, env);
+    if (url.pathname.startsWith('/ml/')) return mercadoLivre(request, env, ctx, url);
     // Ícones e manifest ficam sem login: o iOS busca o apple-touch-icon sem cookie.
     if (ARQUIVOS_PUBLICOS.has(url.pathname)) return env.ASSETS.fetch(request);
     if (url.pathname === '/sair') {
@@ -203,7 +271,7 @@ export default {
       if (request.method !== 'GET' && origin && origin !== url.origin) return json({ erro: 'Origem não permitida.' }, 403);
       if (!env.DB) return json({ erro: 'Banco D1 ainda não ligado (binding DB).' }, 503);
       try {
-        res = await api(request, env, url.pathname);
+        res = await api(request, env, url.pathname, ctx);
       } catch (e) {
         if (e instanceof UserError) res = json({ erro: e.message }, 400);
         else { console.error(e); res = json({ erro: 'Erro interno ao acessar o banco.' }, 500); }
@@ -215,5 +283,11 @@ export default {
     out.headers.set('Cache-Control', 'no-store');
     out.headers.set('X-Robots-Tag', 'noindex');
     return out;
+  },
+
+  // A cada 30 min: revisa as vendas recentes (caso alguma notificação se perca) e mantém o token renovado.
+  async scheduled(event, env, ctx) {
+    if (!env.DB || !ML.configurado(env)) return;
+    ctx.waitUntil(ML.buscarVendasRecentes(env, env.DB, 2).catch((e) => console.error('ML cron', e)));
   },
 };

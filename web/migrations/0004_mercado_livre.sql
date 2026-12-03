@@ -1,0 +1,9 @@
+-- Integração com o Mercado Livre. O Worker também cria estas tabelas sozinho (src/mercadolivre.js),
+-- então aplicar esta migração é opcional. Elas não entram na sincronização com o app desktop.
+CREATE TABLE IF NOT EXISTS integracoes (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ml_vendas (order_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT '',
+    record_id INTEGER, baixado INTEGER NOT NULL DEFAULT 0, comprador TEXT NOT NULL DEFAULT '',
+    resumo TEXT NOT NULL DEFAULT '', total REAL NOT NULL DEFAULT 0, tarifa REAL NOT NULL DEFAULT 0,
+    sem_vinculo TEXT NOT NULL DEFAULT '', baixas TEXT NOT NULL DEFAULT '[]', criado_em TEXT NOT NULL DEFAULT '',
+    atualizado_em INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_ml_vendas_criado ON ml_vendas(criado_em);

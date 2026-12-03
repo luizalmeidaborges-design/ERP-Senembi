@@ -1,0 +1,299 @@
+// Integração com o Mercado Livre: login OAuth da conta de vendedor, notificações de venda (tópico orders_v2),
+// criação do pedido no ERP, baixa de estoque do produto vinculado e aviso pelo Telegram.
+//
+// Segredos/variáveis no Cloudflare: ML_APP_ID, ML_CLIENT_SECRET e, para o aviso, TELEGRAM_BOT_TOKEN.
+// Tokens e estado ficam nas tabelas `integracoes` e `ml_vendas` do D1, que NÃO entram na sincronização
+// com o app desktop (só o pedido criado e o estoque do produto, que estão em `records`, sincronizam).
+import { amount, money, normalizeMlItems, Store, UserError } from './core.js';
+
+const API = 'https://api.mercadolibre.com';
+const AUTH = 'https://auth.mercadolivre.com.br/authorization';
+const CONTADAS = new Set(['paid']); // venda confirmada: cria o pedido e baixa o estoque
+const CANCELADAS = new Set(['cancelled', 'invalid']); // devolve o estoque
+
+const ESQUEMA = [
+  'CREATE TABLE IF NOT EXISTS integracoes (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+  `CREATE TABLE IF NOT EXISTS ml_vendas (order_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT '',
+    record_id INTEGER, baixado INTEGER NOT NULL DEFAULT 0, comprador TEXT NOT NULL DEFAULT '',
+    resumo TEXT NOT NULL DEFAULT '', total REAL NOT NULL DEFAULT 0, tarifa REAL NOT NULL DEFAULT 0,
+    sem_vinculo TEXT NOT NULL DEFAULT '', baixas TEXT NOT NULL DEFAULT '[]', criado_em TEXT NOT NULL DEFAULT '',
+    atualizado_em INTEGER NOT NULL DEFAULT 0)`,
+  'CREATE INDEX IF NOT EXISTS idx_ml_vendas_criado ON ml_vendas(criado_em)',
+];
+let esquemaPronto = false;
+export async function garantirTabelas(db) {
+  if (esquemaPronto) return;
+  await db.batch(ESQUEMA.map((s) => db.prepare(s)));
+  esquemaPronto = true;
+}
+
+async function ler(db, key) {
+  const row = await db.prepare('SELECT value FROM integracoes WHERE key=?').bind(key).first();
+  return row ? JSON.parse(row.value) : null;
+}
+async function gravar(db, key, value) {
+  if (value == null) return db.prepare('DELETE FROM integracoes WHERE key=?').bind(key).run();
+  return db.prepare('INSERT INTO integracoes VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .bind(key, JSON.stringify(value)).run();
+}
+
+export const configurado = (env) => Boolean(env.ML_APP_ID && env.ML_CLIENT_SECRET);
+
+// ---------- vínculo anúncio ↔ produto ----------
+// Ordem: variação vinculada > anúncio vinculado > SKU do anúncio igual ao código do produto (PRD-00001).
+export function acharProduto(produtos, item) {
+  const id = String(item.id || '').toUpperCase();
+  const variacao = item.variation_id ? `${id}:${item.variation_id}` : null;
+  const lista = (p) => (Array.isArray(p.ml_items) ? p.ml_items : []);
+  if (variacao) { const p = produtos.find((x) => lista(x).includes(variacao)); if (p) return p; }
+  const porAnuncio = produtos.find((x) => lista(x).includes(id));
+  if (porAnuncio) return porAnuncio;
+  const sku = String(item.seller_sku || item.seller_custom_field || '').trim().toUpperCase();
+  return sku ? produtos.find((x) => x.code.toUpperCase() === sku) || null : null;
+}
+
+// ---------- OAuth ----------
+export function urlAutorizacao(env, origem, state) {
+  const q = new URLSearchParams({ response_type: 'code', client_id: env.ML_APP_ID, redirect_uri: `${origem}/ml/retorno`, state });
+  return `${AUTH}?${q}`;
+}
+
+async function pedirToken(env, campos) {
+  const res = await fetch(`${API}/oauth/token`, {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: env.ML_APP_ID, client_secret: env.ML_CLIENT_SECRET, ...campos }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    throw new UserError(`Mercado Livre recusou o token: ${data.message || data.error || res.status}`);
+  }
+  return { access_token: data.access_token, refresh_token: data.refresh_token, user_id: data.user_id,
+    expires_at: Date.now() + (Number(data.expires_in) || 21600) * 1000 };
+}
+
+export async function concluirLogin(env, db, code, origem) {
+  const tok = await pedirToken(env, { grant_type: 'authorization_code', code, redirect_uri: `${origem}/ml/retorno` });
+  const antigo = await ler(db, 'ml_auth');
+  const me = await fetch(`${API}/users/me`, { headers: { Authorization: `Bearer ${tok.access_token}` } }).then((r) => r.json()).catch(() => ({}));
+  // Vendas anteriores à primeira conexão não geram pedido nem baixa de estoque (seriam histórico).
+  const desde = antigo && antigo.user_id === tok.user_id && antigo.desde ? antigo.desde : new Date().toISOString();
+  await gravar(db, 'ml_auth', { ...tok, apelido: me.nickname || '', desde });
+}
+
+// O refresh_token só pode ser usado uma vez: se duas execuções renovarem juntas, a segunda relê o banco.
+async function tokenValido(env, db) {
+  const auth = await ler(db, 'ml_auth');
+  if (!auth) return null;
+  if (auth.expires_at - Date.now() > 5 * 60000) return auth;
+  try {
+    const novo = await pedirToken(env, { grant_type: 'refresh_token', refresh_token: auth.refresh_token });
+    const salvo = { ...auth, ...novo };
+    await gravar(db, 'ml_auth', salvo);
+    return salvo;
+  } catch (e) {
+    const atual = await ler(db, 'ml_auth');
+    if (atual && atual.access_token !== auth.access_token) return atual;
+    throw e;
+  }
+}
+
+async function ml(env, db, caminho) {
+  const auth = await tokenValido(env, db);
+  if (!auth) throw new UserError('Conta do Mercado Livre não conectada.');
+  const res = await fetch(`${API}${caminho}`, { headers: { Authorization: `Bearer ${auth.access_token}` } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new UserError(`Mercado Livre (${res.status}): ${data.message || data.error || 'erro'}`);
+  return { data, auth };
+}
+
+// ---------- Telegram ----------
+export async function avisar(env, db, texto) {
+  const chat = await ler(db, 'telegram_chat');
+  if (!env.TELEGRAM_BOT_TOKEN || !chat) return false;
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ chat_id: chat.id, text: texto, disable_web_page_preview: true }),
+  });
+  if (!res.ok) console.error('Telegram', res.status, await res.text());
+  return res.ok;
+}
+
+// Pega a conversa da última mensagem enviada ao bot (o Felipe manda /start para o bot antes de clicar).
+export async function ligarTelegram(env, db) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new UserError('Crie o segredo TELEGRAM_BOT_TOKEN no Cloudflare primeiro.');
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getUpdates`);
+  const data = await res.json().catch(() => ({}));
+  if (!data.ok) throw new UserError('O Telegram recusou o token do bot. Confira o TELEGRAM_BOT_TOKEN.');
+  const msgs = (data.result || []).map((u) => u.message || u.edited_message || u.channel_post).filter(Boolean);
+  const ultima = msgs[msgs.length - 1];
+  if (!ultima) throw new UserError('Nenhuma mensagem encontrada. Abra o bot no Telegram, envie /start e tente de novo.');
+  const chat = { id: ultima.chat.id, nome: ultima.chat.first_name || ultima.chat.title || ultima.chat.username || '' };
+  await gravar(db, 'telegram_chat', chat);
+  await avisar(env, db, '✅ ERP Senembi ligado. Você vai receber aqui as vendas do Mercado Livre.');
+  return chat;
+}
+
+// ---------- vendas ----------
+const quando = (iso) => (iso ? new Date(iso).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short' }) : '');
+
+export async function processarVenda(env, db, orderId) {
+  orderId = String(orderId).replace(/\D/g, '');
+  if (!orderId) return null;
+  await garantirTabelas(db);
+  const { data: o, auth } = await ml(env, db, `/orders/${orderId}`);
+  if (String(o.seller?.id) !== String(auth.user_id)) return null;
+  if (auth.desde && o.date_created && new Date(o.date_created) < new Date(auth.desde)) return null;
+
+  const store = new Store(db);
+  const agora = Date.now();
+  const antes = await db.prepare('SELECT * FROM ml_vendas WHERE order_id=?').bind(orderId).first();
+  const itens = o.order_items || [];
+  const comprador = o.buyer?.nickname || [o.buyer?.first_name, o.buyer?.last_name].filter(Boolean).join(' ') || 'comprador';
+  const resumo = itens.map((x) => `${x.quantity}× ${x.item?.title || x.item?.id}`).join(', ');
+  const total = amount(o.total_amount ?? itens.reduce((t, x) => t + x.unit_price * x.quantity, 0));
+  const tarifa = amount(itens.reduce((t, x) => t + (Number(x.sale_fee) || 0) * (Number(x.quantity) || 1), 0));
+
+  // 1) Venda paga e ainda não baixada: cria o pedido e baixa o estoque.
+  if (CONTADAS.has(o.status) && !(antes && antes.baixado)) {
+    // Reserva a venda antes de mexer no estoque: notificações repetidas não baixam duas vezes.
+    const reserva = await db.prepare(`INSERT INTO ml_vendas(order_id,status,baixado,comprador,resumo,total,tarifa,criado_em,atualizado_em)
+      VALUES (?,?,1,?,?,?,?,?,?) ON CONFLICT(order_id) DO UPDATE SET baixado=1, status=excluded.status, atualizado_em=excluded.atualizado_em
+      WHERE ml_vendas.baixado=0 RETURNING order_id`)
+      .bind(orderId, o.status, comprador, resumo, total, tarifa, o.date_created || new Date().toISOString(), agora).first();
+    if (!reserva) return null;
+
+    const produtos = await store.all('products');
+    const linhas = [];
+    const semVinculo = [];
+    for (const x of itens) {
+      const p = acharProduto(produtos, x.item || {});
+      if (!p) { semVinculo.push(`${x.item?.id}${x.item?.variation_id ? `:${x.item.variation_id}` : ''} (${x.item?.title || ''})`); continue; }
+      const igual = linhas.find((l) => l.id === p.id);
+      if (igual) igual.qty += Number(x.quantity) || 1;
+      else linhas.push({ id: p.id, code: p.code, name: p.name, qty: Number(x.quantity) || 1, unit_sale: amount(x.unit_price) });
+    }
+    let recordId = null;
+    let codigo = '';
+    const baixas = [];
+    if (linhas.length) {
+      try {
+        recordId = await store.save('orders', `ML ${comprador}`.slice(0, 200), {
+        items: linhas, summary: linhas.map((l) => `${l.qty}× ${l.name}`).join(', '),
+        suggested: amount(linhas.reduce((t, l) => t + l.unit_sale * l.qty, 0)), manual_charge: '',
+        charge: total, payment: 'Pago', origin: 'Mercado Livre', ml_order_id: orderId, ml_fee: tarifa,
+        }, '', 'Aberto');
+      } catch (e) {
+        // Libera a venda para a próxima tentativa (notificação repetida ou cron).
+        await db.prepare('UPDATE ml_vendas SET baixado=0 WHERE order_id=?').bind(orderId).run();
+        throw e;
+      }
+      codigo = (await store.get(recordId)).code;
+      // Baixa atômica (json_set no próprio UPDATE): duas vendas simultâneas do mesmo produto não se sobrescrevem.
+      await db.batch(linhas.map((l) => db.prepare(
+        "UPDATE records SET payload=json_set(payload,'$.stock',COALESCE(json_extract(payload,'$.stock'),0)-?) WHERE id=? AND kind='products'")
+        .bind(l.qty, l.id)));
+      for (const l of linhas) {
+        const p = await store.get(l.id);
+        baixas.push({ id: l.id, qty: l.qty, code: l.code, name: l.name, estoque: p ? p.stock : null });
+      }
+    }
+    await db.prepare('UPDATE ml_vendas SET record_id=?, sem_vinculo=?, baixas=? WHERE order_id=?')
+      .bind(recordId, semVinculo.join('; '), JSON.stringify(baixas.map(({ id, qty }) => ({ id, qty }))), orderId).run();
+
+    const texto = [
+      '🛒 Nova venda no Mercado Livre',
+      ...itens.map((x) => `• ${x.quantity}× ${x.item?.title || x.item?.id} — ${money(x.unit_price)}`),
+      `Total: ${money(total)}${tarifa ? ` · Tarifa ML: ${money(tarifa)}` : ''}`,
+      `Comprador: ${comprador} · ${quando(o.date_created)}`,
+      codigo ? `Pedido no ERP: ${codigo}` : null,
+      ...baixas.map((b) => `Estoque ${b.code}: ${b.estoque}${b.estoque <= 0 ? ' ⚠️ zerado' : ''}`),
+      semVinculo.length ? `⚠️ Sem produto vinculado no ERP: ${semVinculo.join('; ')}` : null,
+      `Venda #${orderId}`,
+    ].filter(Boolean).join('\n');
+    await avisar(env, db, texto);
+    return { orderId, recordId, codigo };
+  }
+
+  // 2) Venda cancelada depois da baixa: devolve o estoque e cancela o pedido no ERP.
+  if (CANCELADAS.has(o.status) && antes && antes.baixado && antes.status !== o.status) {
+    const ok = await db.prepare('UPDATE ml_vendas SET status=?, baixado=0, atualizado_em=? WHERE order_id=? AND baixado=1 RETURNING order_id')
+      .bind(o.status, agora, orderId).first();
+    if (!ok) return null;
+    const baixas = JSON.parse(antes.baixas || '[]');
+    const stmts = baixas.map((b) => db.prepare(
+      "UPDATE records SET payload=json_set(payload,'$.stock',COALESCE(json_extract(payload,'$.stock'),0)+?) WHERE id=? AND kind='products'")
+      .bind(b.qty, b.id));
+    if (antes.record_id) stmts.push(db.prepare("UPDATE records SET status='Cancelado' WHERE id=? AND kind='orders'").bind(antes.record_id));
+    if (stmts.length) await db.batch(stmts);
+    await avisar(env, db, `↩️ Venda cancelada no Mercado Livre (#${orderId})\n${antes.resumo}\nEstoque devolvido.`);
+    return { orderId, cancelada: true };
+  }
+
+  // 3) Outros status (aguardando pagamento etc.): só registra para aparecer na lista.
+  await db.prepare(`INSERT INTO ml_vendas(order_id,status,comprador,resumo,total,tarifa,criado_em,atualizado_em) VALUES (?,?,?,?,?,?,?,?)
+    ON CONFLICT(order_id) DO UPDATE SET status=excluded.status, atualizado_em=excluded.atualizado_em`)
+    .bind(orderId, o.status || '', comprador, resumo, total, tarifa, o.date_created || '', agora).run();
+  return null;
+}
+
+// Rede de segurança para notificações perdidas: revisa as vendas recentes (também roda pelo cron).
+export async function buscarVendasRecentes(env, db, dias = 3) {
+  await garantirTabelas(db);
+  const auth = await tokenValido(env, db);
+  if (!auth) return { revisadas: 0, novas: 0 };
+  const de = new Date(Math.max(Date.now() - dias * 86400000, new Date(auth.desde || 0).getTime())).toISOString();
+  const { data } = await ml(env, db, `/orders/search?seller=${auth.user_id}&order.date_created.from=${encodeURIComponent(de)}&sort=date_desc&limit=50`);
+  let novas = 0;
+  for (const o of data.results || []) {
+    try { if (await processarVenda(env, db, o.id)) novas++; } catch (e) { console.error('venda', o.id, e); }
+  }
+  return { revisadas: (data.results || []).length, novas };
+}
+
+// ---------- painel ----------
+export async function estado(env, db, origem) {
+  await garantirTabelas(db);
+  const auth = await ler(db, 'ml_auth');
+  const chat = await ler(db, 'telegram_chat');
+  const { results } = await db.prepare(`SELECT v.*, r.code AS pedido FROM ml_vendas v LEFT JOIN records r ON r.id=v.record_id
+    ORDER BY v.criado_em DESC LIMIT 30`).all();
+  return {
+    configurado: configurado(env), telegram_token: Boolean(env.TELEGRAM_BOT_TOKEN),
+    conta: auth ? { apelido: auth.apelido, user_id: auth.user_id, desde: auth.desde } : null,
+    telegram: chat ? { nome: chat.nome } : null,
+    retorno: `${origem}/ml/retorno`, notificacoes: `${origem}/ml/notificacoes`,
+    vendas: results.map((v) => ({ ...v, baixas: undefined })),
+  };
+}
+
+// Anúncios ativos da conta, para vincular a produtos sem copiar códigos.
+export async function anuncios(env, db) {
+  const auth = await tokenValido(env, db);
+  if (!auth) throw new UserError('Conta do Mercado Livre não conectada.');
+  const { data: ids } = await ml(env, db, `/users/${auth.user_id}/items/search?status=active&limit=100`);
+  const lista = ids.results || [];
+  const out = [];
+  for (let i = 0; i < lista.length; i += 20) {
+    const { data } = await ml(env, db, `/items?ids=${lista.slice(i, i + 20).join(',')}&attributes=id,title,price,available_quantity,permalink,thumbnail,seller_custom_field`);
+    for (const r of data) if (r.code === 200) out.push(r.body);
+  }
+  return out;
+}
+
+export async function vincular(db, itemId, productId) {
+  const [id] = normalizeMlItems(itemId);
+  if (!id) throw new UserError('Informe o anúncio.');
+  const store = new Store(db);
+  const stmts = [];
+  for (const p of await store.all('products')) {
+    const atual = Array.isArray(p.ml_items) ? p.ml_items : [];
+    const quer = p.id === productId;
+    const tem = atual.includes(id);
+    if (quer === tem) continue;
+    const ml_items = quer ? [...atual, id] : atual.filter((x) => x !== id);
+    stmts.push(db.prepare("UPDATE records SET payload=json_set(payload,'$.ml_items',json(?)) WHERE id=?").bind(JSON.stringify(ml_items), p.id));
+  }
+  if (productId != null && !(await store.get(productId))) throw new UserError('Produto não encontrado.');
+  if (stmts.length) await db.batch(stmts);
+}

@@ -47,6 +47,21 @@ No app desktop, use **Configurar web** e informe o endereço (`https://erp-senem
 - **Sem internet:** as alterações ficam marcadas e são enviadas na próxima sincronização.
 - O primeiro PC que sincronizar envia todo o banco local, o que substitui a importação manual.
 
+## Vendas do Mercado Livre
+
+Página **Mercado Livre** (no celular, em **Mais**). Cada venda **paga** de um anúncio vinculado vira um pedido no ERP (pagamento "Pago", valor cobrado = total da venda no ML, tarifa do ML guardada no pedido), baixa o **estoque** do produto e manda um aviso no Telegram. Se a venda for cancelada, o estoque volta e o pedido fica "Cancelado". Vendas feitas antes da primeira conexão são ignoradas.
+
+- **Vínculo anúncio ↔ produto:** pela tabela "Anúncios e produtos" da página, pelo campo *Anúncios do Mercado Livre* do produto (aceita `MLB123…`, link do anúncio ou `MLB123…:variação`) ou, sem fazer nada, quando o **SKU** do anúncio é o código do produto (`PRD-00001`). Venda de anúncio sem vínculo aparece com ⚠️ no aviso e na lista, sem baixar estoque.
+- **Estoque:** campo novo do produto (web e desktop), sincronizado com o app. Pode ficar negativo, para mostrar venda sem peça pronta.
+- **Como chega:** o ML chama `POST /ml/notificacoes` (tópico `orders_v2`) e o Worker responde na hora e consulta `/orders/{id}` com o token da conta. Um cron a cada 30 min revisa as vendas dos últimos 2 dias e renova o token (validade de 6 h).
+- **Tabelas:** `integracoes` (token e conversa do Telegram) e `ml_vendas` (controle para não baixar duas vezes), criadas pelo próprio Worker (`migrations/0004` é opcional). Não entram na sincronização com o desktop.
+
+Configuração (uma vez):
+
+1. developers.mercadolivre.com.br → **Criar aplicação**, logado na conta de vendedor. *URI de redirect* = `https://erp-senembi.luiz-almeidaborges.workers.dev/ml/retorno`; PKCE desligado; escopos de leitura e *offline access*; tópico **Orders → orders_v2**; *URL de notificações* = `https://erp-senembi.luiz-almeidaborges.workers.dev/ml/notificacoes`.
+2. Cloudflare → Worker `erp-senembi` → **Settings → Variables and Secrets**: `ML_APP_ID` (Text, o App ID), `ML_CLIENT_SECRET` (Secret, a Secret Key) e `TELEGRAM_BOT_TOKEN` (Secret, token do bot criado no @BotFather).
+3. No ERP, página Mercado Livre: **Conectar conta** e autorizar; depois mande `/start` para o bot no Telegram e clique em **Ligar Telegram**.
+
 ## Diferenças em relação ao desktop
 
 - Produto eletrônico e pedido: a quantidade é digitada ao lado de cada item marcado, e não mais numa lista "2,1,4".
