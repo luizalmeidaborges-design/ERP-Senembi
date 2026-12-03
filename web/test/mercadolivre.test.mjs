@@ -33,14 +33,14 @@ function d1() {
   };
 }
 
-const env = (db) => ({ DB: db, ML_APP_ID: '123', ML_CLIENT_SECRET: 's', TELEGRAM_BOT_TOKEN: 't', ERP_USUARIO: 'u', ERP_SENHA: 'p' });
+const env = (db) => ({ DB: db, ML_APP_ID: '123', ML_CLIENT_SECRET: 's', ERP_USUARIO: 'u', ERP_SENHA: 'p' });
 const SELLER = 999;
 
 function mockFetch(orders, sent) {
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
     const res = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-    if (u.includes('api.telegram.org') && u.endsWith('/sendMessage')) { sent.push(JSON.parse(init.body).text); return res({ ok: true }); }
+    sent.push(u); // toda chamada externa fica registrada: nada pode ir para fora da API do ML
     if (u.endsWith('/oauth/token')) return res({ access_token: 'novo', refresh_token: 'r2', expires_in: 21600, user_id: SELLER });
     const m = u.match(/\/orders\/(\d+)$/);
     if (m) return orders[m[1]] ? res(orders[m[1]]) : res({ message: 'not found' }, 404);
@@ -60,7 +60,6 @@ async function preparar() {
   await db.prepare("INSERT INTO counters VALUES ('products',2)").run();
   await db.prepare("INSERT INTO integracoes VALUES ('ml_auth',?)").bind(JSON.stringify({
     access_token: 'a', refresh_token: 'r', user_id: SELLER, expires_at: Date.now() + 3600e3, desde: '2026-01-01T00:00:00Z' })).run();
-  await db.prepare("INSERT INTO integracoes VALUES ('telegram_chat',?)").bind(JSON.stringify({ id: 1, nome: 'Felipe' })).run();
   return { db, store };
 }
 
@@ -84,7 +83,7 @@ test('acha o produto por variação, anúncio e SKU', () => {
   assert.equal(ML.acharProduto(ps, { id: 'MLB9' }), null);
 });
 
-test('venda paga cria pedido, baixa estoque uma vez só e avisa', async () => {
+test('venda paga cria pedido, baixa estoque uma vez só', async () => {
   const { db, store } = await preparar();
   const sent = [];
   mockFetch({ 500: venda(500, 'paid', [
@@ -101,17 +100,16 @@ test('venda paga cria pedido, baixa estoque uma vez só e avisa', async () => {
   assert.equal(pedido.payment, 'Pago');
   assert.equal(pedido.charge, 84); // total pago no ML, inclusive o item sem vínculo
   assert.deepEqual(pedido.items.map((x) => [x.id, x.qty, x.unit_sale]), [[16, 2, 35], [32, 1, 9]]);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0], /Nova venda/);
-  assert.match(sent[0], /Sem produto vinculado.*MLB3330003/);
-  assert.match(sent[0], /Tarifa ML: R\$ 8,40/);
+  assert.equal(pedido.ml_fee, 8.4); // tarifa por unidade × 2
+  const linha = await db.prepare("SELECT sem_vinculo FROM ml_vendas WHERE order_id='500'").first();
+  assert.match(linha.sem_vinculo, /MLB3330003/);
 
   // Notificação repetida e cron: nada muda.
   assert.equal(await ML.processarVenda(e, db, '500'), null);
   await ML.buscarVendasRecentes(e, db);
   assert.equal((await store.get(16)).stock, 3);
   assert.equal((await store.all('orders')).length, 1);
-  assert.equal(sent.length, 1);
+  assert.ok(sent.every((u) => u.startsWith('https://api.mercadolibre.com/')));
 });
 
 test('cancelamento devolve o estoque e cancela o pedido', async () => {
@@ -128,7 +126,7 @@ test('cancelamento devolve o estoque e cancela o pedido', async () => {
   assert.equal((await store.get(recordId)).status, 'Cancelado');
   await ML.processarVenda(e, db, '600');
   assert.equal((await store.get(16)).stock, 5);
-  assert.equal(sent.length, 2);
+  assert.ok(sent.every((u) => u.startsWith('https://api.mercadolibre.com/')));
 });
 
 test('ignora venda de outro vendedor, anterior à conexão ou ainda não paga', async () => {
@@ -142,7 +140,7 @@ test('ignora venda de outro vendedor, anterior à conexão ou ainda não paga', 
   }, sent);
   for (const id of ['1', '2', '3']) assert.equal(await ML.processarVenda(env(db), db, id), null);
   assert.equal((await store.get(16)).stock, 5);
-  assert.equal(sent.length, 0);
+  assert.ok(sent.every((u) => u.startsWith('https://api.mercadolibre.com/')));
   const st = await ML.estado(env(db), db, 'https://x');
   assert.deepEqual(st.vendas.map((v) => v.status), ['payment_required']);
 });

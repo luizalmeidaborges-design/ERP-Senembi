@@ -1,10 +1,10 @@
 // Integração com o Mercado Livre: login OAuth da conta de vendedor, notificações de venda (tópico orders_v2),
-// criação do pedido no ERP, baixa de estoque do produto vinculado e aviso pelo Telegram.
+// criação do pedido no ERP e baixa de estoque do produto vinculado.
 //
-// Segredos/variáveis no Cloudflare: ML_APP_ID, ML_CLIENT_SECRET e, para o aviso, TELEGRAM_BOT_TOKEN.
+// Variáveis no Cloudflare: ML_APP_ID e ML_CLIENT_SECRET.
 // Tokens e estado ficam nas tabelas `integracoes` e `ml_vendas` do D1, que NÃO entram na sincronização
 // com o app desktop (só o pedido criado e o estoque do produto, que estão em `records`, sincronizam).
-import { amount, money, normalizeMlItems, Store, UserError } from './core.js';
+import { amount, normalizeMlItems, Store, UserError } from './core.js';
 
 const API = 'https://api.mercadolibre.com';
 const AUTH = 'https://auth.mercadolivre.com.br/authorization';
@@ -107,36 +107,7 @@ async function ml(env, db, caminho) {
   return { data, auth };
 }
 
-// ---------- Telegram ----------
-export async function avisar(env, db, texto) {
-  const chat = await ler(db, 'telegram_chat');
-  if (!env.TELEGRAM_BOT_TOKEN || !chat) return false;
-  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ chat_id: chat.id, text: texto, disable_web_page_preview: true }),
-  });
-  if (!res.ok) console.error('Telegram', res.status, await res.text());
-  return res.ok;
-}
-
-// Pega a conversa da última mensagem enviada ao bot (o Felipe manda /start para o bot antes de clicar).
-export async function ligarTelegram(env, db) {
-  if (!env.TELEGRAM_BOT_TOKEN) throw new UserError('Crie o segredo TELEGRAM_BOT_TOKEN no Cloudflare primeiro.');
-  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getUpdates`);
-  const data = await res.json().catch(() => ({}));
-  if (!data.ok) throw new UserError('O Telegram recusou o token do bot. Confira o TELEGRAM_BOT_TOKEN.');
-  const msgs = (data.result || []).map((u) => u.message || u.edited_message || u.channel_post).filter(Boolean);
-  const ultima = msgs[msgs.length - 1];
-  if (!ultima) throw new UserError('Nenhuma mensagem encontrada. Abra o bot no Telegram, envie /start e tente de novo.');
-  const chat = { id: ultima.chat.id, nome: ultima.chat.first_name || ultima.chat.title || ultima.chat.username || '' };
-  await gravar(db, 'telegram_chat', chat);
-  await avisar(env, db, '✅ ERP Senembi ligado. Você vai receber aqui as vendas do Mercado Livre.');
-  return chat;
-}
-
 // ---------- vendas ----------
-const quando = (iso) => (iso ? new Date(iso).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short' }) : '');
-
 export async function processarVenda(env, db, orderId) {
   orderId = String(orderId).replace(/\D/g, '');
   if (!orderId) return null;
@@ -193,25 +164,11 @@ export async function processarVenda(env, db, orderId) {
       await db.batch(linhas.map((l) => db.prepare(
         "UPDATE records SET payload=json_set(payload,'$.stock',COALESCE(json_extract(payload,'$.stock'),0)-?) WHERE id=? AND kind='products'")
         .bind(l.qty, l.id)));
-      for (const l of linhas) {
-        const p = await store.get(l.id);
-        baixas.push({ id: l.id, qty: l.qty, code: l.code, name: l.name, estoque: p ? p.stock : null });
-      }
+      for (const l of linhas) baixas.push({ id: l.id, qty: l.qty });
     }
     await db.prepare('UPDATE ml_vendas SET record_id=?, sem_vinculo=?, baixas=? WHERE order_id=?')
-      .bind(recordId, semVinculo.join('; '), JSON.stringify(baixas.map(({ id, qty }) => ({ id, qty }))), orderId).run();
+      .bind(recordId, semVinculo.join('; '), JSON.stringify(baixas), orderId).run();
 
-    const texto = [
-      '🛒 Nova venda no Mercado Livre',
-      ...itens.map((x) => `• ${x.quantity}× ${x.item?.title || x.item?.id} — ${money(x.unit_price)}`),
-      `Total: ${money(total)}${tarifa ? ` · Tarifa ML: ${money(tarifa)}` : ''}`,
-      `Comprador: ${comprador} · ${quando(o.date_created)}`,
-      codigo ? `Pedido no ERP: ${codigo}` : null,
-      ...baixas.map((b) => `Estoque ${b.code}: ${b.estoque}${b.estoque <= 0 ? ' ⚠️ zerado' : ''}`),
-      semVinculo.length ? `⚠️ Sem produto vinculado no ERP: ${semVinculo.join('; ')}` : null,
-      `Venda #${orderId}`,
-    ].filter(Boolean).join('\n');
-    await avisar(env, db, texto);
     return { orderId, recordId, codigo };
   }
 
@@ -226,7 +183,6 @@ export async function processarVenda(env, db, orderId) {
       .bind(b.qty, b.id));
     if (antes.record_id) stmts.push(db.prepare("UPDATE records SET status='Cancelado' WHERE id=? AND kind='orders'").bind(antes.record_id));
     if (stmts.length) await db.batch(stmts);
-    await avisar(env, db, `↩️ Venda cancelada no Mercado Livre (#${orderId})\n${antes.resumo}\nEstoque devolvido.`);
     return { orderId, cancelada: true };
   }
 
@@ -255,13 +211,11 @@ export async function buscarVendasRecentes(env, db, dias = 3) {
 export async function estado(env, db, origem) {
   await garantirTabelas(db);
   const auth = await ler(db, 'ml_auth');
-  const chat = await ler(db, 'telegram_chat');
   const { results } = await db.prepare(`SELECT v.*, r.code AS pedido FROM ml_vendas v LEFT JOIN records r ON r.id=v.record_id
     ORDER BY v.criado_em DESC LIMIT 30`).all();
   return {
-    configurado: configurado(env), telegram_token: Boolean(env.TELEGRAM_BOT_TOKEN),
+    configurado: configurado(env),
     conta: auth ? { apelido: auth.apelido, user_id: auth.user_id, desde: auth.desde } : null,
-    telegram: chat ? { nome: chat.nome } : null,
     retorno: `${origem}/ml/retorno`, notificacoes: `${origem}/ml/notificacoes`,
     vendas: results.map((v) => ({ ...v, baixas: undefined })),
   };

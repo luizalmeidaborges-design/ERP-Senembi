@@ -489,15 +489,7 @@ async function mlPage(main) {
         : h('p', { class: 'muted' }, 'Entre com a conta do Mercado Livre e autorize o app.'),
       h('div', { class: 'bar' },
         st.configurado ? h('a', { class: 'btn' + (st.conta ? '' : ' primary'), href: '/ml/conectar' }, st.conta ? 'Conectar de novo' : 'Conectar conta') : null,
-        st.conta ? act('Desconectar', async () => { if (!confirm('Desconectar a conta do Mercado Livre?')) return; await api('/api/ml/desconectar', 'POST'); render(); return 'Conta desconectada.'; }, 'btn danger') : null))),
-    h('div', { class: 'ml-step' }, ok(st.telegram), h('div', {},
-      h('strong', {}, 'Aviso no Telegram'),
-      st.telegram ? h('p', {}, `Avisos vão para ${st.telegram.nome || 'a sua conversa'}.`)
-        : h('p', { class: 'muted' }, st.telegram_token ? 'Abra o seu bot no Telegram, envie /start e clique em Ligar Telegram.'
-          : 'Crie um bot com o @BotFather e grave o token como TELEGRAM_BOT_TOKEN no Cloudflare.'),
-      h('div', { class: 'bar' },
-        st.telegram_token ? act(st.telegram ? 'Ligar de novo' : 'Ligar Telegram', async () => { await api('/api/ml/telegram', 'POST'); render(); return 'Telegram ligado.'; }, st.telegram ? 'btn' : 'btn primary') : null,
-        st.telegram ? act('Enviar teste', async () => { await api('/api/ml/telegram/teste', 'POST'); return 'Mensagem enviada.'; }) : null))));
+        st.conta ? act('Desconectar', async () => { if (!confirm('Desconectar a conta do Mercado Livre?')) return; await api('/api/ml/desconectar', 'POST'); render(); return 'Conta desconectada.'; }, 'btn danger') : null))));
 
   const vincBox = h('div', {}, h('p', { class: 'muted' }, 'Clique em Carregar anúncios para ver os anúncios ativos e escolher o produto de cada um.'));
   async function carregarAnuncios() {

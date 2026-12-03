@@ -156,11 +156,6 @@ async function apiMercadoLivre(request, env, path, m) {
     await ML.vincular(db, b.item_id, b.product_id == null || b.product_id === '' ? null : Number(b.product_id));
     return json({ ok: true });
   }
-  if (path === '/api/ml/telegram' && m === 'POST') return json(await ML.ligarTelegram(env, db));
-  if (path === '/api/ml/telegram/teste' && m === 'POST') {
-    if (!(await ML.avisar(env, db, '🔔 Teste do ERP Senembi: os avisos de venda chegam aqui.'))) throw new UserError('Telegram ainda não ligado.');
-    return json({ ok: true });
-  }
   if (path === '/api/ml/desconectar' && m === 'POST') {
     await ML.garantirTabelas(db);
     await db.prepare("DELETE FROM integracoes WHERE key='ml_auth'").run();
