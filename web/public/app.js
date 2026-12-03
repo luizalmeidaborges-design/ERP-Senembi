@@ -2,7 +2,7 @@
 
 const PAGES = [
   ['filaments', 'Filamentos'], ['components', 'Materiais Eletrônicos'], ['products', 'Produtos'],
-  ['orders', 'Pedidos'], ['projects', 'Projetos'], ['settings', 'Informações adicionais'],
+  ['orders', 'Pedidos'], ['projects', 'Projetos'], ['mercadolivre', 'Mercado Livre'], ['settings', 'Informações adicionais'],
   ['calendar', 'Calendário'], ['pending', 'Tarefas Pendentes'],
 ];
 const MATERIALS = ['PLA', 'PETG', 'ABS', 'ASA', 'TPU', 'PA', 'PA-CF', 'Outro'];
@@ -212,6 +212,10 @@ function product(old) {
     section('Itens adicionais'),
     field('Descrição (bucha, parafuso...)', input('additional_items', g('additional_items'))),
     field('Custo adicional por unidade (R$)', numInput('additional_cost', g('additional_cost', 0))),
+    section('Estoque e Mercado Livre'),
+    field('Estoque (unidades prontas)', input('stock', g('stock', 0), { inputmode: 'numeric' })),
+    field('Anúncios do Mercado Livre (MLB…, separados por vírgula)', input('ml_items', (g('ml_items', []) || []).join(', '), { placeholder: 'MLB1234567890' })),
+    h('p', { class: 'note full' }, 'Cada venda paga de um anúncio vinculado cria um pedido e baixa o estoque. Também vincula sozinho quando o SKU do anúncio é o código do produto (ex.: ' + (old?.code || 'PRD-00001') + '). Para vincular escolhendo da lista, use a página Mercado Livre.'),
     section('Prévia do orçamento'), quote);
   openDialog('Produto' + (old ? ` · ${old.code}` : ''), body, {
     onSave: () => saveRecord('products', old, collect()),
@@ -318,7 +322,7 @@ const COLUMNS = {
   components: [['Código', (r) => r.code], ['Nome', (r) => r.name], ['Descrição', (r) => r.description],
     ['Qtd/pacote', (r) => r.quantity, 'num'], ['Valor/pacote', (r) => money(r.package_value), 'num'], ['Fornecedor', (r) => r.supplier]],
   products: [['Código', (r) => r.code], ['Produto', (r) => r.name], ['Tipo', (r) => r.type],
-    ['Custo', (r) => money(r.cost), 'num'], ['Preço sugerido', (r) => money(r.sale), 'num']],
+    ['Custo', (r) => money(r.cost), 'num'], ['Preço sugerido', (r) => money(r.sale), 'num'], ['Estoque', (r) => r.stock ?? 0, 'num']],
   orders: [['OP', (r) => r.code], ['Cliente', (r) => r.name], ['Produtos', (r) => r.summary], ['Entrega', (r) => showDate(r.due)],
     ['Cobrança', (r) => money(r.charge), 'num'], ['Status', (r) => r.status], ['Pagamento', (r) => r.payment]],
   projects: [['Código', (r) => r.code], ['Projeto', (r) => r.name], ['Cliente', (r) => r.client], ['Prazo', (r) => showDate(r.due)],
@@ -452,6 +456,77 @@ function pendingPage(main) {
     table([['Prazo', (e) => showDate(e.date)], ['Origem', (e) => e.source], ['Tarefa ou entrega', (e) => e.description], ['Status', (e) => e.status]], rows));
 }
 
+// ---------- Mercado Livre ----------
+const ML_STATUS = { paid: 'Paga', cancelled: 'Cancelada', invalid: 'Inválida', confirmed: 'Confirmada',
+  payment_required: 'Aguardando pagamento', payment_in_process: 'Pagamento em análise', partially_paid: 'Paga em parte',
+  partially_refunded: 'Reembolso parcial', pending_cancel: 'Cancelando' };
+
+async function mlPage(main) {
+  const bar = h('div', { class: 'bar' }, h('h1', {}, 'Mercado Livre'));
+  const body = h('div', {}, h('p', { class: 'muted' }, 'Carregando…'));
+  main.append(bar, body);
+  let st;
+  try { st = await api('/api/ml/estado'); } catch (e) { body.replaceChildren(h('p', { class: 'err' }, e.message)); return; }
+  if (page !== 'mercadolivre') return;
+  const act = (label, fn, cls = 'btn') => h('button', { class: cls, type: 'button', onclick: async (ev) => {
+    ev.target.disabled = true;
+    try { const msg = await fn(); if (msg) toast(msg); } catch (e) { toast(e.message); } finally { ev.target.disabled = false; }
+  } }, label);
+  const ok = (cond) => h('span', { class: 'ml-ok' + (cond ? ' sim' : '') }, cond ? '✓' : '○');
+  const copiar = (txt) => h('div', { class: 'ml-url' }, h('code', {}, txt),
+    h('button', { class: 'btn small', type: 'button', onclick: () => navigator.clipboard.writeText(txt).then(() => toast('Copiado.')) }, 'Copiar'));
+
+  const passos = h('div', { class: 'panel' }, h('h2', {}, 'Ligação'),
+    h('div', { class: 'ml-step' }, ok(st.configurado), h('div', {},
+      h('strong', {}, 'App no Mercado Livre'),
+      st.configurado ? h('p', { class: 'muted' }, 'ML_APP_ID e ML_CLIENT_SECRET configurados.')
+        : h('p', { class: 'muted' }, 'Crie o app em developers.mercadolivre.com.br e grave ML_APP_ID e ML_CLIENT_SECRET no Cloudflare.'),
+      h('p', { class: 'muted' }, 'URI de redirect do app:'), copiar(st.retorno),
+      h('p', { class: 'muted' }, 'URL de notificações (tópico Orders → orders_v2):'), copiar(st.notificacoes))),
+    h('div', { class: 'ml-step' }, ok(st.conta), h('div', {},
+      h('strong', {}, 'Conta de vendedor'),
+      st.conta ? h('p', {}, `Conectada: ${st.conta.apelido || st.conta.user_id}. Vendas a partir de ${new Date(st.conta.desde).toLocaleString('pt-BR')} viram pedido no ERP.`)
+        : h('p', { class: 'muted' }, 'Entre com a conta do Mercado Livre e autorize o app.'),
+      h('div', { class: 'bar' },
+        st.configurado ? h('a', { class: 'btn' + (st.conta ? '' : ' primary'), href: '/ml/conectar' }, st.conta ? 'Conectar de novo' : 'Conectar conta') : null,
+        st.conta ? act('Desconectar', async () => { if (!confirm('Desconectar a conta do Mercado Livre?')) return; await api('/api/ml/desconectar', 'POST'); render(); return 'Conta desconectada.'; }, 'btn danger') : null))));
+
+  const vincBox = h('div', {}, h('p', { class: 'muted' }, 'Clique em Carregar anúncios para ver os anúncios ativos e escolher o produto de cada um.'));
+  async function carregarAnuncios() {
+    const lista = await api('/api/ml/anuncios');
+    const dono = (id) => state.products.find((p) => (p.ml_items || []).includes(id)) || null;
+    vincBox.replaceChildren(table([
+      ['Anúncio', (a) => h('a', { href: a.permalink, target: '_blank', rel: 'noopener noreferrer' }, a.id)],
+      ['Título', (a) => a.title],
+      ['Preço', (a) => money(a.price), 'num'],
+      ['Disp. ML', (a) => a.available_quantity, 'num'],
+      ['Produto do ERP', (a) => {
+        const sku = String(a.seller_custom_field || '').toUpperCase();
+        const atual = dono(a.id);
+        const porSku = !atual && state.products.find((p) => p.code.toUpperCase() === sku);
+        const sel = h('select', { 'aria-label': `Produto do anúncio ${a.id}`, onchange: async () => {
+          try { await api('/api/ml/vinculo', 'PUT', { item_id: a.id, product_id: sel.value || null }); await reload(); toast('Vínculo salvo.'); }
+          catch (e) { toast(e.message); }
+        } }, h('option', { value: '' }, porSku ? `(pelo SKU: ${porSku.code})` : '— sem vínculo —'),
+          state.products.map((p) => h('option', { value: p.id, selected: atual?.id === p.id }, `${p.code} · ${p.name} (estoque ${p.stock ?? 0})`)));
+        return sel;
+      }]], lista));
+    return lista.length ? '' : 'Nenhum anúncio ativo.';
+  }
+  const anunciosPanel = h('div', { class: 'panel' }, h('h2', {}, 'Anúncios e produtos'),
+    st.conta ? act('Carregar anúncios', carregarAnuncios) : h('p', { class: 'muted' }, 'Conecte a conta para listar os anúncios.'), vincBox);
+
+  const vendas = h('div', { class: 'panel' }, h('div', { class: 'bar' }, h('h2', {}, 'Últimas vendas'),
+    st.conta ? act('Buscar vendas agora', async () => { const r = await api('/api/ml/buscar', 'POST'); render(); return `${r.revisadas} vendas revisadas, ${r.novas} novas.`; }) : null),
+  table([
+    ['Data', (v) => (v.criado_em ? new Date(v.criado_em).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : '')],
+    ['Venda', (v) => '#' + v.order_id], ['Comprador', (v) => v.comprador], ['Itens', (v) => v.resumo],
+    ['Total', (v) => money(v.total), 'num'], ['Situação', (v) => ML_STATUS[v.status] || v.status],
+    ['Pedido ERP', (v) => v.pedido || (v.sem_vinculo ? '⚠️ sem vínculo' : '')]], st.vendas));
+  body.replaceChildren(passos, anunciosPanel, vendas,
+    h('p', { class: 'muted' }, 'Só vendas pagas criam pedido e baixam estoque; se a venda for cancelada, o estoque volta e o pedido fica Cancelado. O ERP também revisa as vendas a cada 30 minutos, caso algum aviso do Mercado Livre se perca.'));
+}
+
 const title = (k) => PAGES.find(([key]) => key === k)[1];
 
 function render() {
@@ -464,6 +539,7 @@ function render() {
   if (EDITORS[page]) listPage(main, page);
   else if (page === 'settings') settingsPage(main);
   else if (page === 'calendar') calendarPage(main);
+  else if (page === 'mercadolivre') mlPage(main);
   else pendingPage(main);
   document.title = `${title(page)} · Senembi T-Labs | ERP`;
 }
@@ -479,9 +555,10 @@ const ICONS = {
   projects: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   calendar: '<rect x="3.5" y="5" width="17" height="15" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
   settings: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".9"/>',
+  mercadolivre: '<path d="M5 8h14l-1.2 11.2a1.5 1.5 0 0 1-1.5 1.3H7.7a1.5 1.5 0 0 1-1.5-1.3z"/><path d="M9 10V7a3 3 0 0 1 6 0v3"/>',
 };
 const TAB_MAIN = [['filaments', 'Filamentos'], ['products', 'Produtos'], ['orders', 'Pedidos'], ['pending', 'Tarefas']];
-const TAB_MORE = ['components', 'projects', 'calendar', 'settings'];
+const TAB_MORE = ['components', 'projects', 'mercadolivre', 'calendar', 'settings'];
 const icon = (k) => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true'); s.innerHTML = ICONS[k]; return s; };
 
 function renderTabbar() {

@@ -128,6 +128,20 @@ export function addProductCost(quote, extra, profit) {
   return result;
 }
 
+// Aceita "MLB123", "MLB-123", links de anúncio (…/MLB-123-titulo) e "MLB123:456" (variação específica).
+export function normalizeMlItems(value) {
+  const list = Array.isArray(value) ? value.join(' ') : String(value ?? '');
+  const out = [];
+  for (const part of list.toUpperCase().split(/[\s,;]+/)) {
+    if (!part) continue;
+    const m = part.match(/MLB-?(\d{6,})(?::(\d+))?/);
+    if (!m) throw new UserError(`Anúncio do Mercado Livre inválido: ${part}. Use o código MLB do anúncio.`);
+    const id = `MLB${m[1]}${m[2] ? `:${m[2]}` : ''}`;
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 const text = (v, max = 2000) => String(v ?? '').trim().slice(0, max);
 const ids = (list) => [...new Set((Array.isArray(list) ? list : []).map(Number).filter(Number.isInteger))];
 const pick = (options, value, fallback) => (options.includes(value) ? value : fallback);
@@ -307,7 +321,13 @@ export class Store {
   }
 
   async saveProduct(input, id) {
-    return this.save('products', input.name, await this.productQuote(input, id), '', '', id);
+    const payload = await this.productQuote(input, id);
+    // Estoque (unidades prontas) e anúncios do Mercado Livre vinculados: as vendas do ML baixam este estoque.
+    const stock = number(input.stock ?? 0, 'Estoque', -1e9);
+    if (!Number.isInteger(stock)) throw new UserError('O estoque deve ser um número inteiro.');
+    payload.stock = stock;
+    payload.ml_items = normalizeMlItems(input.ml_items);
+    return this.save('products', input.name, payload, '', '', id);
   }
 
   async saveOrder(input, id) {

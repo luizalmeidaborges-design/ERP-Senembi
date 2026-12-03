@@ -14,7 +14,7 @@ from tkinter import font as tkfont
 
 from backup import Backup
 from core import (DEFAULT_RATES, Store, add_product_cost, amount, data_dir, display_date,
-                  electronic_quote, energy_cost, iso_date, money, number, print_quote)
+                  electronic_quote, energy_cost, iso_date, ml_items, money, number, print_quote)
 from sync import SyncConfig, synchronize
 from updater import check_and_stage, launch_cached, read_config
 
@@ -313,7 +313,7 @@ class ERP:
         columns = {
             'filaments': ('Código', 'Material', 'Descrição', 'Carretel (g)', 'Valor', 'Fornecedor'),
             'components': ('Código', 'Nome', 'Descrição', 'Qtd/pacote', 'Valor/pacote', 'Fornecedor'),
-            'products': ('Código', 'Produto', 'Tipo', 'Custo', 'Preço sugerido'),
+            'products': ('Código', 'Produto', 'Tipo', 'Custo', 'Preço sugerido', 'Estoque'),
             'orders': ('OP', 'Cliente', 'Produtos', 'Entrega', 'Cobrança', 'Status', 'Pagamento'),
             'projects': ('Código', 'Projeto', 'Cliente', 'Prazo', 'Orçamento', 'Status'),
         }[kind]
@@ -331,7 +331,7 @@ class ERP:
             elif kind == 'components':
                 values = (r['code'], r['name'], r['description'], r['quantity'], money(r['package_value']), r['supplier'])
             elif kind == 'products':
-                values = (r['code'], r['name'], r['type'], money(r['cost']), money(r['sale']))
+                values = (r['code'], r['name'], r['type'], money(r['cost']), money(r['sale']), r.get('stock', 0))
             elif kind == 'orders':
                 values = (r['code'], r['name'], r['summary'], display_date(r['due']),
                           money(r['charge']), r['status'], r['payment'])
@@ -482,7 +482,15 @@ class ERP:
         additional_items = entry(d.content, 'Descrição (bucha, parafuso...)', get('additional_items'))
         additional_cost = entry(d.content, 'Custo adicional por unidade (R$)',
                                 get('additional_cost', '0'))
+        form_section(d.content, 'Estoque e Mercado Livre')
+        stock = entry(d.content, 'Estoque (unidades prontas)', get('stock', 0))
+        listings = entry(d.content, 'Anúncios do Mercado Livre (MLB...)', ', '.join(get('ml_items', []) or []))
+        form_note(d.content, 'As vendas pagas no Mercado Livre baixam este estoque e viram pedido (pela versão web). '
+                  'Também vincula sozinho quando o SKU do anúncio é o código do produto.')
         def save():
+            units = number(stock.get(), 'Estoque', minimum=-1e9)
+            if units != int(units): raise ValueError('O estoque deve ser um número inteiro.')
+            linked = ml_items(listings.get())
             m = number(margin.get(), 'Lucro')
             mode = kind.get()
             payload = {'type': mode, 'profit': float(m)}
@@ -514,6 +522,7 @@ class ERP:
             payload.update(additional_items=additional_items.get().strip(),
                            additional_cost=float(number(additional_cost.get(), 'Custo adicional')))
             payload.update(add_product_cost(quote, additional_cost.get(), m))
+            payload.update(stock=int(units), ml_items=linked)
             self.store.save('products', name.get(), payload, id_=get('id') or None)
         d.save_button(save)
 

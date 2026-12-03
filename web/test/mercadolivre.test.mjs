@@ -1,0 +1,195 @@
+// Testa a integração com o Mercado Livre usando um D1 simulado (node:sqlite) e a API do ML simulada.
+// Executar na pasta web/:  node --test test/
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { normalizeMlItems, Store, UserError } from '../src/core.js';
+import * as ML from '../src/mercadolivre.js';
+import worker from '../src/worker.js';
+
+const MIG = fileURLToPath(new URL('../migrations/', import.meta.url));
+
+// Interface mínima do D1 sobre o SQLite do Node.
+function d1() {
+  const raw = new DatabaseSync(':memory:');
+  for (const f of readdirSync(MIG).sort()) raw.exec(readFileSync(MIG + f, 'utf8'));
+  const stmt = (sql, args = []) => ({
+    bind: (...a) => stmt(sql, a),
+    first: async () => raw.prepare(sql).get(...args) ?? null,
+    all: async () => ({ results: raw.prepare(sql).all(...args) }),
+    run: async () => raw.prepare(sql).run(...args),
+    _run: () => raw.prepare(sql).all(...args),
+  });
+  return {
+    raw,
+    prepare: (sql) => stmt(sql),
+    batch: async (list) => {
+      raw.exec('BEGIN');
+      try { const out = list.map((s) => ({ results: s._run() })); raw.exec('COMMIT'); return out; }
+      catch (e) { raw.exec('ROLLBACK'); throw e; }
+    },
+  };
+}
+
+const env = (db) => ({ DB: db, ML_APP_ID: '123', ML_CLIENT_SECRET: 's', ERP_USUARIO: 'u', ERP_SENHA: 'p' });
+const SELLER = 999;
+
+function mockFetch(orders, sent) {
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const res = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    sent.push(u); // toda chamada externa fica registrada: nada pode ir para fora da API do ML
+    if (u.endsWith('/oauth/token')) return res({ access_token: 'novo', refresh_token: 'r2', expires_in: 21600, user_id: SELLER });
+    const m = u.match(/\/orders\/(\d+)$/);
+    if (m) return orders[m[1]] ? res(orders[m[1]]) : res({ message: 'not found' }, 404);
+    if (u.includes('/orders/search')) return res({ results: Object.values(orders).map((o) => ({ id: o.id })) });
+    throw new Error('fetch inesperado: ' + u);
+  };
+}
+
+async function preparar() {
+  const db = d1();
+  await ML.garantirTabelas(db);
+  const store = new Store(db);
+  await db.prepare("INSERT INTO records(id,kind,code,name,payload) VALUES (16,'products','PRD-00001','Suporte',?)")
+    .bind(JSON.stringify({ type: 'Impresso', cost: 10, sale: 30, stock: 5, ml_items: ['MLB1110001'] })).run();
+  await db.prepare("INSERT INTO records(id,kind,code,name,payload) VALUES (32,'products','PRD-00002','Chaveiro',?)")
+    .bind(JSON.stringify({ type: 'Impresso', cost: 2, sale: 8 })).run();
+  await db.prepare("INSERT INTO counters VALUES ('products',2)").run();
+  await db.prepare("INSERT INTO integracoes VALUES ('ml_auth',?)").bind(JSON.stringify({
+    access_token: 'a', refresh_token: 'r', user_id: SELLER, expires_at: Date.now() + 3600e3, desde: '2026-01-01T00:00:00Z' })).run();
+  return { db, store };
+}
+
+const venda = (id, status, itens, extra = {}) => ({
+  id, status, date_created: '2026-12-03T10:00:00.000-03:00', total_amount: itens.reduce((t, x) => t + x.unit_price * x.quantity, 0),
+  seller: { id: SELLER }, buyer: { nickname: 'COMPRADOR1' }, order_items: itens, ...extra,
+});
+
+test('normaliza códigos e links de anúncio', () => {
+  assert.deepEqual(normalizeMlItems('MLB-1234567, mlb7654321:55 https://produto.mercadolivre.com.br/MLB-1234567-suporte'),
+    ['MLB1234567', 'MLB7654321:55']);
+  assert.deepEqual(normalizeMlItems(''), []);
+  assert.throws(() => normalizeMlItems('abc'), UserError);
+});
+
+test('acha o produto por variação, anúncio e SKU', () => {
+  const ps = [{ id: 1, code: 'PRD-00001', ml_items: ['MLB1'] }, { id: 2, code: 'PRD-00002', ml_items: ['MLB1:7'] }, { id: 3, code: 'PRD-00003' }];
+  assert.equal(ML.acharProduto(ps, { id: 'MLB1', variation_id: 7 }).id, 2);
+  assert.equal(ML.acharProduto(ps, { id: 'MLB1', variation_id: 8 }).id, 1);
+  assert.equal(ML.acharProduto(ps, { id: 'MLB9', seller_sku: 'prd-00003' }).id, 3);
+  assert.equal(ML.acharProduto(ps, { id: 'MLB9' }), null);
+});
+
+test('venda paga cria pedido, baixa estoque uma vez só', async () => {
+  const { db, store } = await preparar();
+  const sent = [];
+  mockFetch({ 500: venda(500, 'paid', [
+    { item: { id: 'MLB1110001', title: 'Suporte' }, quantity: 2, unit_price: 35, sale_fee: 4.2 },
+    { item: { id: 'MLB2220002', title: 'Chaveiro', seller_sku: 'PRD-00002' }, quantity: 1, unit_price: 9 },
+    { item: { id: 'MLB3330003', title: 'Sem vínculo' }, quantity: 1, unit_price: 5 }]) }, sent);
+  const e = env(db);
+  const r = await ML.processarVenda(e, db, '500');
+  assert.ok(r.recordId);
+  assert.equal((await store.get(16)).stock, 3);
+  assert.equal((await store.get(32)).stock, -1);
+  const pedido = await store.get(r.recordId);
+  assert.equal(pedido.kind, 'orders');
+  assert.equal(pedido.payment, 'Pago');
+  assert.equal(pedido.charge, 84); // total pago no ML, inclusive o item sem vínculo
+  assert.deepEqual(pedido.items.map((x) => [x.id, x.qty, x.unit_sale]), [[16, 2, 35], [32, 1, 9]]);
+  assert.equal(pedido.ml_fee, 8.4); // tarifa por unidade × 2
+  const linha = await db.prepare("SELECT sem_vinculo FROM ml_vendas WHERE order_id='500'").first();
+  assert.match(linha.sem_vinculo, /MLB3330003/);
+
+  // Notificação repetida e cron: nada muda.
+  assert.equal(await ML.processarVenda(e, db, '500'), null);
+  await ML.buscarVendasRecentes(e, db);
+  assert.equal((await store.get(16)).stock, 3);
+  assert.equal((await store.all('orders')).length, 1);
+  assert.ok(sent.every((u) => u.startsWith('https://api.mercadolibre.com/')));
+});
+
+test('cancelamento devolve o estoque e cancela o pedido', async () => {
+  const { db, store } = await preparar();
+  const sent = [];
+  const orders = { 600: venda(600, 'paid', [{ item: { id: 'MLB1110001', title: 'Suporte' }, quantity: 1, unit_price: 30 }]) };
+  mockFetch(orders, sent);
+  const e = env(db);
+  const { recordId } = await ML.processarVenda(e, db, '600');
+  assert.equal((await store.get(16)).stock, 4);
+  orders[600] = { ...orders[600], status: 'cancelled' };
+  await ML.processarVenda(e, db, '600');
+  assert.equal((await store.get(16)).stock, 5);
+  assert.equal((await store.get(recordId)).status, 'Cancelado');
+  await ML.processarVenda(e, db, '600');
+  assert.equal((await store.get(16)).stock, 5);
+  assert.ok(sent.every((u) => u.startsWith('https://api.mercadolibre.com/')));
+});
+
+test('ignora venda de outro vendedor, anterior à conexão ou ainda não paga', async () => {
+  const { db, store } = await preparar();
+  const sent = [];
+  const item = [{ item: { id: 'MLB1110001' }, quantity: 1, unit_price: 30 }];
+  mockFetch({
+    1: venda(1, 'paid', item, { seller: { id: 1 } }),
+    2: venda(2, 'paid', item, { date_created: '2025-12-01T10:00:00Z' }),
+    3: venda(3, 'payment_required', item),
+  }, sent);
+  for (const id of ['1', '2', '3']) assert.equal(await ML.processarVenda(env(db), db, id), null);
+  assert.equal((await store.get(16)).stock, 5);
+  assert.ok(sent.every((u) => u.startsWith('https://api.mercadolibre.com/')));
+  const st = await ML.estado(env(db), db, 'https://x');
+  assert.deepEqual(st.vendas.map((v) => v.status), ['payment_required']);
+});
+
+test('token vencido é renovado antes de consultar', async () => {
+  const { db } = await preparar();
+  await db.prepare("UPDATE integracoes SET value=json_set(value,'$.expires_at',0) WHERE key='ml_auth'").run();
+  mockFetch({ 7: venda(7, 'payment_required', []) }, []);
+  await ML.processarVenda(env(db), db, '7');
+  const auth = JSON.parse((await db.prepare("SELECT value FROM integracoes WHERE key='ml_auth'").first()).value);
+  assert.equal(auth.access_token, 'novo');
+  assert.equal(auth.refresh_token, 'r2');
+  assert.equal(auth.desde, '2026-01-01T00:00:00Z');
+});
+
+test('vínculo pela lista move o anúncio entre produtos', async () => {
+  const { db, store } = await preparar();
+  await ML.vincular(db, 'MLB1110001', 32);
+  assert.deepEqual((await store.get(16)).ml_items, []);
+  assert.deepEqual((await store.get(32)).ml_items, ['MLB1110001']);
+  await ML.vincular(db, 'MLB1110001', null);
+  assert.deepEqual((await store.get(32)).ml_items, []);
+});
+
+test('rota de notificação responde na hora e processa depois', async () => {
+  const { db, store } = await preparar();
+  mockFetch({ 800: venda(800, 'paid', [{ item: { id: 'MLB1110001' }, quantity: 1, unit_price: 30 }]) }, []);
+  const pend = [];
+  const ctx = { waitUntil: (p) => pend.push(p) };
+  const notif = (body) => worker.fetch(new Request('https://erp.test/ml/notificacoes', { method: 'POST', body: JSON.stringify(body) }), env(db), ctx);
+  assert.equal((await notif({ topic: 'orders_v2', resource: '/orders/800', application_id: 999 })).status, 200);
+  assert.equal(pend.length, 0); // outro app: ignora
+  assert.equal((await notif({ topic: 'orders_v2', resource: '/orders/800', application_id: 123, user_id: SELLER })).status, 200);
+  await Promise.all(pend);
+  assert.equal((await store.get(16)).stock, 4);
+  // Conectar sem login vai para o login.
+  const r = await worker.fetch(new Request('https://erp.test/ml/conectar'), env(db), ctx);
+  assert.equal(r.headers.get('Location'), '/login');
+});
+
+test('produto salvo pela web guarda estoque e anúncios', async () => {
+  const { db, store } = await preparar();
+  await db.prepare("INSERT INTO records(id,kind,code,name,payload) VALUES (48,'filaments','PLA-PRE-00001','Preto',?)")
+    .bind(JSON.stringify({ material: 'PLA', reel_g: 1000, value: 100, density: 1.24 })).run();
+  const id = await store.saveProduct({ name: 'Peça', type: 'Impresso', profit: 30, filament_ids: [48], weight_g: 10,
+    print_hours: 1, labor_hours: 0, hour_rate: 0, additional_cost: 0, stock: '7', ml_items: 'MLB-1234567' }, null);
+  const p = await store.get(id);
+  assert.equal(p.stock, 7);
+  assert.deepEqual(p.ml_items, ['MLB1234567']);
+  await assert.rejects(store.saveProduct({ name: 'X', type: 'Impresso', profit: 30, filament_ids: [48], weight_g: 1,
+    print_hours: 1, labor_hours: 0, hour_rate: 0, additional_cost: 0, stock: '1,5' }, null), UserError);
+});
