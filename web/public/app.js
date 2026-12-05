@@ -557,8 +557,8 @@ const ICONS = {
   settings: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".9"/>',
   mercadolivre: '<path d="M5 8h14l-1.2 11.2a1.5 1.5 0 0 1-1.5 1.3H7.7a1.5 1.5 0 0 1-1.5-1.3z"/><path d="M9 10V7a3 3 0 0 1 6 0v3"/>',
 };
-const TAB_MAIN = [['filaments', 'Filamentos'], ['products', 'Produtos'], ['orders', 'Pedidos'], ['pending', 'Tarefas']];
-const TAB_MORE = ['components', 'projects', 'mercadolivre', 'calendar', 'settings'];
+const TAB_MAIN = [['filaments', 'Filamentos'], ['products', 'Produtos'], ['orders', 'Pedidos'], ['mercadolivre', 'ML']];
+const TAB_MORE = ['pending', 'components', 'projects', 'calendar', 'settings'];
 const icon = (k) => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true'); s.innerHTML = ICONS[k]; return s; };
 
 function renderTabbar() {
